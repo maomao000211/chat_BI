@@ -1,0 +1,30 @@
+[
+  {
+    "conn_id": "mysql-local",
+    "type": "mysql",
+    "db": "t_test",
+    "connect": {
+      "host": "127.0.0.1",
+      "port": 3306,
+      "user": "root",
+      "password": "love1234",
+      "database": "t_test",
+      "ssl": false,
+      "method": "tcp"
+    }
+  },
+  {
+    "conn_id": "pg-local",
+    "type": "postgres",
+    "db": "public",
+    "connect": {
+      "host": "127.0.0.1",
+      "port": 5432,
+      "user": "postgres",
+      "password": "your_password",
+      "database": "postgres",
+      "ssl": false,
+      "method": "tcp"
+    }
+  }
+]

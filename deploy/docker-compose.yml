@@ -1,0 +1,25 @@
+version: '3'
+
+services:
+  chatbi:
+    # Build from the server directory
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    image: chatbi:latest
+    container_name: chatbi
+    restart: unless-stopped
+    ports:
+      # Map host port 3001 to container port 3001
+      - "3001:3001"
+    # Load environment variables from .env file
+    env_file:
+      - .env
+    environment:
+      # Ensure port matches
+      - PORT=3001
+      # Persist data path inside container
+      - ACTIVE_CONNECTIONS_FILE=/app/data/active-connections.json
+    volumes:
+      # Persist data directory to host
+      - ./data:/app/data

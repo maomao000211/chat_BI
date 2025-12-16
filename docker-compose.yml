@@ -1,0 +1,17 @@
+services:
+  chatbi:
+    image: node:18-alpine
+    working_dir: /app
+    command: sh -c "node dist/main.js"
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      AI_API_KEY: "sk-17b1fa2dd51c40cca3ae5c8b17232365"
+      AI_API_URL: "https://api.deepseek.com/v1/chat/completions"
+      AI_MODEL: "deepseek-chat"
+      ACTIVE_CONNECTIONS_FILE: "/app/.tmp/active-connections.json"
+    volumes:
+      - ./server:/app
+      - ./data/tmp:/app/.tmp
+    restart: unless-stopped

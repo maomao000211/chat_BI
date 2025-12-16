@@ -1,0 +1,365 @@
+version: "1.0"
+name: "chatbi_local_notes_bootstrap"
+description: "ChatBI 本地验证：连接 Postgres + 字段注释读写（Trae 自动化）"
+
+steps:
+  - name: "probe:hello"
+    uses: shell
+    with:
+      run: |
+        echo "Trae plan started at: $(date)"
+        echo "cwd: $(pwd)"
+  - name: "check:docker"
+    uses: shell
+    with:
+      run: |
+        command -v docker >/dev/null 2>&1 || echo "Docker 未安装，将使用本地 PostgreSQL"
+        docker ps >/dev/null 2>&1 || true
+
+  - name: "check:node_pnpm"
+    uses: shell
+    with:
+      run: |
+        node -v
+        corepack enable || true
+        npm i -g pnpm@9 || true
+        pnpm -v
+
+  # 1) 启动本地 Postgres（容器名 chatbi-pg）
+  steps:
+    - name: "pg:up"
+      uses: shell
+      with:
+        run: |
+          set -e
+          echo "[pg:up] ensure local PostgreSQL running..."
+          brew list postgresql@16 >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install postgresql@16
+          brew services list | grep -q 'postgresql@16.*started' || brew services start postgresql@16
+          for i in $(seq 1 30); do
+            if command -v pg_isready >/dev/null 2>&1; then
+              /opt/homebrew/opt/postgresql@16/bin/pg_isready -q && break || sleep 1
+            else
+              psql postgres -c "select 1" >/dev/null 2>&1 && break || sleep 1
+            fi
+          done
+          echo "[pg:up] PostgreSQL ready"
+          psql postgres -tc "SELECT 1 FROM pg_roles WHERE rolname='chatbi'" | grep -q 1 || psql postgres -c "CREATE USER chatbi WITH PASSWORD 'devpass' SUPERUSER;"
+          psql postgres -tc "SELECT 1 FROM pg_database WHERE datname='chatbi'" | grep -q 1 || createdb -O chatbi chatbi
+        docker run --name chatbi-pg \
+          -e POSTGRES_PASSWORD=devpass \
+          -e POSTGRES_USER=chatbi \
+          -e POSTGRES_DB=chatbi \
+          -p 5432:5432 -d postgres:16
+        for i in $(seq 1 30); do
+          docker exec chatbi-pg pg_isready -U chatbi -d chatbi && break || sleep 1
+        done
+
+  - name: "pg:init_schema"
+    uses: shell
+    with:
+      run: |
+        echo "[pg:init_schema] creating schema/tables..."
+        PGPASSWORD=devpass psql -U chatbi -d chatbi <<'SQL'
+        CREATE SCHEMA IF NOT EXISTS sales;
+        CREATE TABLE IF NOT EXISTS sales.orders(
+          id SERIAL PRIMARY KEY,
+          user_id INT NOT NULL,
+          amount NUMERIC(10,2) NOT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT now()
+        );
+        COMMENT ON COLUMN sales.orders.amount IS '订单金额（元）';
+        SQL
+        echo "[pg:init_schema] done"
+
+  # 2) 创建后端项目骨架（ChatBI/server）
+  - name: "repo:init"
+    uses: shell
+    with:
+      run: |
+        set -e
+        echo "[repo:init] using existing server/..."
+        cd server
+        corepack enable || true
+        pnpm -v || npm i -g pnpm@9
+        pnpm install
+        pnpm add pg @nestjs/config class-validator class-transformer pino pino-pretty
+        pnpm add -D @types/node
+        cat > .env <<'ENV'
+        PG_HOST=127.0.0.1
+        PG_PORT=5432
+        PG_DATABASE=chatbi
+        PG_USER=chatbi
+        PG_PASSWORD=devpass
+        ENV
+        echo "[repo:init] deps ready"
+
+  # 3) 写入后端代码
+  - name: "server:files"
+    uses: fs.write
+    with:
+      files:
+        - path: "server/src/main.ts"
+          content: |
+            import { NestFactory } from '@nestjs/core';
+            import { AppModule } from './app.module';
+            import { ValidationPipe } from '@nestjs/common';
+            async function bootstrap() {
+              const app = await NestFactory.create(AppModule, { bufferLogs: true });
+              app.enableCors();
+              app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true }));
+              await app.listen(3001);
+              console.log('ChatBI API listening on http://localhost:3001');
+            }
+            bootstrap();
+        - path: "server/src/health.controller.ts"
+          content: |
+            import { Controller, Get } from '@nestjs/common';
+            @Controller('api/health')
+            export class HealthController {
+              @Get()
+              ok() { return { ok: true, name: 'ChatBI', ts: Date.now() }; }
+            }
+        - path: "server/src/pg/pg.module.ts"
+          content: |
+            import { Module } from '@nestjs/common';
+            import { PgService } from './pg.service';
+            @Module({ providers: [PgService], exports: [PgService] })
+            export class PgModule {}
+        - path: "server/src/pg/pg.service.ts"
+          content: |
+            import { Injectable } from '@nestjs/common';
+            import { Client } from 'pg';
+            import { ConfigService } from '@nestjs/config';
+            export type PgConfig = { host: string; port: number; database: string; user: string; password: string; };
+            @Injectable()
+            export class PgService {
+              constructor(private cfg: ConfigService) {}
+              getConfig(): PgConfig {
+                return {
+                  host: this.cfg.get('PG_HOST')!,
+                  port: Number(this.cfg.get('PG_PORT') ?? 5432),
+                  database: this.cfg.get('PG_DATABASE')!,
+                  user: this.cfg.get('PG_USER')!,
+                  password: this.cfg.get('PG_PASSWORD')!,
+                };
+              }
+              newClient(over?: Partial<PgConfig>) {
+                const base = this.getConfig();
+                const cfg = { ...base, ...(over ?? {}) };
+                return new Client(cfg);
+              }
+              async test(over?: Partial<PgConfig>): Promise<string> {
+                const c = this.newClient(over);
+                await c.connect();
+                const r = await c.query('select version()');
+                await c.end();
+                return r.rows?.[0]?.version ?? '';
+              }
+            }
+        - path: "server/src/meta/meta.module.ts"
+          content: |
+            import { Module } from '@nestjs/common';
+            import { MetaController } from './meta.controller';
+            import { PgModule } from '../pg/pg.module';
+            @Module({ imports: [PgModule], controllers: [MetaController] })
+            export class MetaModule {}
+        - path: "server/src/meta/meta.controller.ts"
+          content: |
+            import { Controller, Get, Param } from '@nestjs/common';
+            import { PgService } from '../pg/pg.service';
+            const SQL = `
+            select
+              c.table_schema,
+              c.table_name,
+              c.column_name,
+              c.udt_name,
+              (c.is_nullable = 'YES') as nullable,
+              pd.description as comment
+            from information_schema.columns c
+            left join pg_catalog.pg_class pc
+              on pc.relname = c.table_name
+              and pc.relnamespace = (select oid from pg_namespace where nspname = c.table_schema)
+            left join pg_catalog.pg_description pd
+              on pd.objoid = pc.oid and pd.objsubid = c.ordinal_position
+            where c.table_schema not in ('pg_catalog','information_schema')
+            order by c.table_schema, c.table_name, c.ordinal_position
+            `;
+            @Controller('api/metadata')
+            export class MetaController {
+              constructor(private pg: PgService) {}
+              @Get(':connId')
+              async loadAll() {
+                const client = this.pg.newClient();
+                await client.connect();
+                const res = await client.query(SQL);
+                await client.end();
+                const schemas = new Map<string, any>();
+                for (const r of res.rows as any[]) {
+                  if (!schemas.has(r.table_schema)) schemas.set(r.table_schema, { name: r.table_schema, tables: new Map() });
+                  const s = schemas.get(r.table_schema);
+                  if (!s.tables.has(r.table_name)) s.tables.set(r.table_name, { name: r.table_name, columns: [] });
+                  s.tables.get(r.table_name).columns.push({
+                    name: r.column_name, udt: r.udt_name, nullable: r.nullable, comment: r.comment ?? null
+                  });
+                }
+                return { schemas: [...schemas.values()].map((s: any) => ({ name: s.name, tables: [...s.tables.values()] })) };
+              }
+            }
+        - path: "server/src/comment/comment.module.ts"
+          content: |
+            import { Module } from '@nestjs/common';
+            import { CommentController } from './comment.controller';
+            import { PgModule } from '../pg/pg.module';
+            @Module({ imports: [PgModule], controllers: [CommentController] })
+            export class CommentModule {}
+        - path: "server/src/comment/dto.ts"
+          content: |
+            import { IsNotEmpty, IsOptional, IsString } from 'class-validator';
+            export class ColumnCommentDto {
+              @IsString() @IsNotEmpty() schema!: string;
+              @IsString() @IsNotEmpty() table!: string;
+              @IsString() @IsNotEmpty() column!: string;
+              @IsOptional() @IsString() comment?: string;
+            }
+        - path: "server/src/comment/comment.controller.ts"
+          content: |
+            import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+            import { PgService } from '../pg/pg.service';
+            import { ColumnCommentDto } from './dto';
+            @Controller('api/columns')
+            export class CommentController {
+              constructor(private pg: PgService) {}
+              @Get('comments')
+              async list(@Query('schema') schema: string, @Query('table') table: string) {
+                const client = this.pg.newClient();
+                await client.connect();
+                const res = await client.query(
+                  `
+                  SELECT a.attname as column, d.description as comment
+                  FROM pg_attribute a
+                  JOIN pg_class c ON a.attrelid = c.oid
+                  JOIN pg_namespace n ON c.relnamespace = n.oid
+                  LEFT JOIN pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum
+                  WHERE a.attnum > 0 AND NOT a.attisdropped
+                    AND n.nspname = $1 AND c.relname = $2
+                  ORDER BY a.attnum
+                  `, [schema, table]
+                );
+                await client.end();
+                return res.rows;
+              }
+              @Post('comment')
+              async set(@Body() dto: ColumnCommentDto) {
+                const client = this.pg.newClient();
+                await client.connect();
+                const ident = `"${dto.schema}"."${dto.table}"."${dto.column}"`;
+                const sql = `COMMENT ON COLUMN ${ident} IS ${dto.comment == null ? 'NULL' : '$$' + dto.comment + '$$'}`;
+                await client.query(sql);
+                await client.end();
+                return { ok: true };
+              }
+            }
+        - path: "server/src/app.module.ts"
+          content: |
+            import { Module } from '@nestjs/common';
+            import { ConfigModule } from '@nestjs/config';
+            import { PgModule } from './pg/pg.module';
+            import { MetaModule } from './meta/meta.module';
+            import { CommentModule } from './comment/comment.module';
+            import { HealthController } from './health.controller';
+            import { ConnectionsController } from './connections.controller';
+            @Module({
+              imports: [
+                ConfigModule.forRoot({ isGlobal: true }),
+                PgModule,
+                MetaModule,
+                CommentModule,
+              ],
+              controllers: [HealthController, ConnectionsController],
+              providers: [],
+            })
+            export class AppModule {}
+        - path: "server/package.json"
+          merge: true
+          content: |
+            {
+              "scripts": {
+                "start:dev": "nest start --watch",
+                "start": "node dist/main.js",
+                "build": "nest build",
+                "format": "prettier --write \"src/**/*.ts\""
+              }
+            }
+
+  # 4) 启动后端
+  - name: "server:start"
+    uses: shell
+    with:
+      cwd: "server"
+      run: |
+        set -e
+        echo "[server:start] building..."
+        pnpm build
+        echo "[server:start] starting..."
+        node dist/main.js &
+        echo $! > .server.pid
+        for i in $(seq 1 30); do
+          if curl -sf http://localhost:3001/api/health >/dev/null 2>&1; then
+            echo "[server:start] health OK"
+            break
+          else
+            echo "[server:start] waiting health..."
+            sleep 1
+          fi
+        done
+        echo "[server:start] health payload:" && curl -s http://localhost:3001/api/health
+
+  # 5) 接口自测
+  - name: "api:test_connection"
+    uses: shell
+    with:
+      run: |
+        curl -s -X POST http://localhost:3001/api/connections/test \
+          -H "Content-Type: application/json" \
+          -d '{"host":"127.0.0.1","port":5432,"database":"chatbi","user":"chatbi","password":"devpass"}' | tee /tmp/conn_test.json
+        echo
+        grep -q '"ok":true' /tmp/conn_test.json
+
+  - name: "api:get_metadata"
+    uses: shell
+    with:
+      run: |
+        curl -s http://localhost:3001/api/metadata/local | tee /tmp/meta.json
+        echo
+        grep -q '"schemas"' /tmp/meta.json
+
+  - name: "api:list_comments"
+    uses: shell
+    with:
+      run: |
+        curl -s "http://localhost:3001/api/columns/comments?schema=sales&table=orders" | tee /tmp/comments.json
+        echo
+        grep -q '"column"' /tmp/comments.json
+
+  - name: "api:set_comment"
+    uses: shell
+    with:
+      run: |
+        curl -s -X POST http://localhost:3001/api/columns/comment \
+          -H "Content-Type: application/json" \
+          -d '{"schema":"sales","table":"orders","column":"user_id","comment":"下单用户ID"}' | tee /tmp/setc.json
+        echo
+        grep -q '"ok":true' /tmp/setc.json
+        curl -s "http://localhost:3001/api/columns/comments?schema=sales&table=orders" | grep -q '下单用户ID'
+
+  # 6) 完成提示
+  - name: "done:tips"
+    uses: shell
+    with:
+      run: |
+        echo "✅ ChatBI 本地验证完成："
+        echo "  - 健康检查:     http://localhost:3001/api/health"
+        echo "  - 元数据:       GET  /api/metadata/local"
+        echo "  - 测试连接:     POST /api/connections/test"
+        echo "  - 列注释读取:   GET  /api/columns/comments?schema=sales&table=orders"
+        echo "  - 列注释写入:   POST /api/columns/comment"

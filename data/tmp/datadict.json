@@ -1,0 +1,41 @@
+{
+  "notes": [
+    {
+      "conn_id": "mysql@host.docker.internal:3306/",
+      "schema_name": "Couple360",
+      "table_name": "t_payment_order",
+      "column_name": "product_type",
+      "meaning": "商品类型",
+      "visibility": "team",
+      "updated_at": "2025-12-10T05:45:47.083Z"
+    }
+  ],
+  "synonyms": [],
+  "enums": [
+    {
+      "conn_id": "mysql@host.docker.internal:3306/",
+      "schema_name": "Couple360",
+      "table_name": "t_payment_order",
+      "column_name": "product_type",
+      "entry_type": "enum",
+      "code_value": "1：永久会员",
+      "explanation": "1：永久会员",
+      "visibility": "team",
+      "updated_at": "2025-12-10T05:45:47.087Z"
+    },
+    {
+      "conn_id": "mysql@host.docker.internal:3306/",
+      "schema_name": "Couple360",
+      "table_name": "t_payment_order",
+      "column_name": "product_type",
+      "entry_type": "enum",
+      "code_value": "10：周订阅",
+      "explanation": "10：周订阅",
+      "visibility": "team",
+      "updated_at": "2025-12-10T05:45:47.089Z"
+    }
+  ],
+  "joins": [],
+  "metrics": [],
+  "tableNotes": []
+}

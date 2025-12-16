@@ -1,0 +1,8 @@
+version: "1.0"
+name: "hello"
+steps:
+  - name: "echo"
+    uses: shell
+    with:
+      run: |
+        echo "Hello from Trae at $(date)"
